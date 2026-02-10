@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#1a1a1a">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📦</text></svg>">
+  <title>3D Viewer</title>
+  <script type="module" src="https://unpkg.com/@google/model-viewer@4.1.0/dist/model-viewer.min.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; background: #1a1a1a; color: #e0e0e0; }
+
+    .toolbar { display: flex; align-items: center; gap: 8px; padding: 12px; background: #252525; border-bottom: 1px solid #333; }
+    .toolbar button { padding: 8px 16px; border: none; border-radius: 6px; background: #3b82f6; color: white; font-size: 14px; cursor: pointer; white-space: nowrap; }
+    .toolbar button:hover { background: #2563eb; }
+    .toolbar .dir-name { color: #888; font-size: 13px; }
+
+    .main { flex: 1; display: flex; overflow: hidden; }
+
+    .sidebar { width: 280px; overflow-y: auto; border-right: 1px solid #333; background: #202020; padding: 8px 0; scrollbar-width: thin; scrollbar-color: #444 transparent; }
+    .sidebar::-webkit-scrollbar { width: 6px; }
+    .sidebar::-webkit-scrollbar-thumb { background: #444; border-radius: 3px; }
+
+    .tree-item { padding: 6px 12px; cursor: pointer; font-size: 13px; display: flex; align-items: center; gap: 6px; user-select: none; }
+    .tree-item:hover { background: #2a2a2a; transition: background 0.15s; }
+    .tree-item.active { background: #3b82f6; color: white; }
+    .tree-dir { font-weight: 500; }
+    .tree-dir::before { content: "▶"; font-size: 10px; transition: transform 0.15s; display: inline-block; width: 14px; }
+    .tree-dir.open::before { transform: rotate(90deg); }
+    .tree-children { display: none; }
+    .tree-children.open { display: block; }
+    .tree-file { padding-left: calc(12px + var(--depth) * 16px); }
+    .tree-dir-label { padding-left: calc(12px + var(--depth) * 16px); }
+
+    .viewer {
+      flex: 1; display: flex; align-items: center; justify-content: center; position: relative;
+      background-color: #2a2a2a;
+      background-image:
+        linear-gradient(rgba(255,255,255,.03) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255,255,255,.03) 1px, transparent 1px);
+      background-size: 40px 40px;
+    }
+    .viewer #viewer { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+    .viewer model-viewer { width: 100%; height: 100%; --poster-color: transparent; }
+    .empty-state { color: #999; font-size: 15px; }
+    .statusbar { padding: 6px 12px; background: #252525; border-top: 1px solid #333; font-size: 12px; color: #888; }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <button id="openBtn">폴더 열기</button>
+    <span class="dir-name" id="dirLabel"></span>
+  </div>
+  <div class="main">
+    <div class="sidebar" id="sidebar"></div>
+    <div class="viewer" id="viewerWrap">
+      <div id="viewer">
+        <div class="empty-state" id="emptyState">폴더를 선택하고 3D 파일을 클릭하세요</div>
+        <model-viewer id="mv" camera-controls auto-rotate shadow-intensity="1" environment-image="neutral" min-camera-orbit="auto auto 0%" max-camera-orbit="auto auto 200%" style="width:100%;height:100%;display:none"></model-viewer>
+      </div>
+    </div>
+  </div>
+  <div class="statusbar" id="statusbar" aria-live="polite">준비</div>
+
+  <script type="module">
+    const dirLabel = document.getElementById("dirLabel");
+    const sidebar = document.getElementById("sidebar");
+    const statusbar = document.getElementById("statusbar");
+    const emptyState = document.getElementById("emptyState");
+    const mv = document.getElementById("mv");
+
+    if (!("showDirectoryPicker" in window)) {
+      document.getElementById("openBtn").disabled = true;
+      emptyState.textContent = "이 브라우저는 폴더 열기를 지원하지 않습니다 (Chrome/Edge 필요)";
+      statusbar.textContent = "미지원 브라우저";
+    }
+
+    const modelExts = [".glb", ".gltf"];
+    const fileMap = new Map();
+    const blobCache = new Map();
+    let activeEl = null;
+
+    mv.addEventListener("progress", (e) => {
+      const pct = Math.round(e.detail.totalProgress * 100);
+      statusbar.textContent = `로딩: ${mv.getAttribute("alt")} (${pct}%)`;
+    });
+    mv.addEventListener("load", () => {
+      statusbar.textContent = mv.getAttribute("alt");
+    });
+    mv.addEventListener("error", () => {
+      statusbar.textContent = "모델 로드 실패";
+      mv.style.display = "none";
+      emptyState.textContent = "모델을 로드할 수 없습니다";
+      emptyState.style.display = "";
+    });
+
+    // IndexedDB — handle 저장/복원
+    function openDB() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open("3d-viewer", 1);
+        req.onupgradeneeded = () => req.result.createObjectStore("state");
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function saveDirHandle(handle) {
+      const db = await openDB();
+      const tx = db.transaction("state", "readwrite");
+      tx.objectStore("state").put(handle, "dirHandle");
+    }
+
+    async function loadDirHandle() {
+      const db = await openDB();
+      const tx = db.transaction("state", "readonly");
+      const req = tx.objectStore("state").get("dirHandle");
+      return new Promise((resolve) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      });
+    }
+
+    // 디렉토리 재귀 스캔
+    async function scanDir(dirHandle, prefix = "") {
+      const paths = [];
+      for await (const entry of dirHandle.values()) {
+        const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.kind === "directory") {
+          paths.push(...await scanDir(entry, path));
+        } else if (modelExts.some((ext) => entry.name.toLowerCase().endsWith(ext))) {
+          const file = await entry.getFile();
+          fileMap.set(path, file);
+          paths.push(path);
+        }
+      }
+      return paths;
+    }
+
+    // 폴더 열기 공통 로직
+    async function openDirectory(dirHandle) {
+      fileMap.clear();
+      blobCache.forEach((url) => URL.revokeObjectURL(url));
+      blobCache.clear();
+
+      dirLabel.textContent = dirHandle.name;
+      statusbar.textContent = "스캔 중…";
+
+      const modelFiles = await scanDir(dirHandle);
+
+      sidebar.replaceChildren();
+      if (modelFiles.length === 0) {
+        const msg = document.createElement("div");
+        msg.style.cssText = "padding:12px;color:#999";
+        msg.textContent = "3D 파일 없음";
+        sidebar.appendChild(msg);
+        statusbar.textContent = "3D 파일을 찾을 수 없습니다";
+        return;
+      }
+
+      const tree = buildTree(modelFiles);
+      renderTree(tree, sidebar, 0);
+      statusbar.textContent = `${modelFiles.length}개 파일`;
+    }
+
+    // 버튼 클릭 — 새 폴더 선택
+    document.getElementById("openBtn").addEventListener("click", async () => {
+      try {
+        const dirHandle = await window.showDirectoryPicker();
+        await saveDirHandle(dirHandle);
+        await openDirectory(dirHandle);
+      } catch (e) {
+        if (e.name !== "AbortError") statusbar.textContent = "폴더를 열 수 없습니다";
+      }
+    });
+
+    // 페이지 로드 — 저장된 폴더 복원
+    (async () => {
+      try {
+        const handle = await loadDirHandle();
+        if (!handle) return;
+        const perm = await handle.requestPermission({ mode: "read" });
+        if (perm !== "granted") return;
+        await openDirectory(handle);
+      } catch {
+        statusbar.textContent = "이전 폴더를 다시 열 수 없습니다";
+      }
+    })();
+
+    function buildTree(paths) {
+      const root = [];
+      for (const fullPath of paths) {
+        const parts = fullPath.split("/");
+        let current = root;
+        for (let i = 0; i < parts.length; i++) {
+          const name = parts[i];
+          if (i === parts.length - 1) {
+            current.push({ name, path: fullPath, type: "file" });
+          } else {
+            let dir = current.find((n) => n.type === "directory" && n.name === name);
+            if (!dir) {
+              dir = { name, type: "directory", children: [] };
+              current.push(dir);
+            }
+            current = dir.children;
+          }
+        }
+      }
+      return sortTree(root);
+    }
+
+    function sortTree(nodes) {
+      nodes.sort((a, b) => {
+        if (a.type !== b.type) return a.type === "directory" ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+      for (const n of nodes) {
+        if (n.children) sortTree(n.children);
+      }
+      return nodes;
+    }
+
+    function renderTree(nodes, container, depth) {
+      for (const node of nodes) {
+        if (node.type === "directory") {
+          const dir = document.createElement("div");
+          dir.className = "tree-item tree-dir tree-dir-label open";
+          dir.style.setProperty("--depth", String(depth));
+          dir.textContent = node.name;
+          const children = document.createElement("div");
+          children.className = "tree-children open";
+          dir.addEventListener("click", () => {
+            dir.classList.toggle("open");
+            children.classList.toggle("open");
+          });
+          container.appendChild(dir);
+          container.appendChild(children);
+          renderTree(node.children, children, depth + 1);
+        } else {
+          const file = document.createElement("div");
+          file.className = "tree-item tree-file";
+          file.style.setProperty("--depth", String(depth));
+          file.textContent = node.name;
+          file.addEventListener("click", () => {
+            if (activeEl) activeEl.classList.remove("active");
+            file.classList.add("active");
+            activeEl = file;
+            loadModel(node.path, node.name);
+          });
+          container.appendChild(file);
+        }
+      }
+    }
+
+    window.addEventListener("beforeunload", () => {
+      blobCache.forEach((url) => URL.revokeObjectURL(url));
+    });
+
+    function loadModel(path, name) {
+      statusbar.textContent = `로딩: ${name}…`;
+      let blobUrl = blobCache.get(path);
+      if (!blobUrl) {
+        const file = fileMap.get(path);
+        if (!file) return;
+        blobUrl = URL.createObjectURL(file);
+        blobCache.set(path, blobUrl);
+      }
+      emptyState.style.display = "none";
+      mv.style.display = "";
+      mv.setAttribute("alt", name);
+      mv.setAttribute("src", blobUrl);
+    }
+  </script>
+</body>
+</html>
