@@ -6,7 +6,14 @@
   <meta name="theme-color" content="#1a1a1a">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📦</text></svg>">
   <title>3D Viewer</title>
-  <script type="module" src="https://unpkg.com/@google/model-viewer@4.1.0/dist/model-viewer.min.js"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.185.1/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.185.1/examples/jsm/"
+      }
+    }
+  </script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; background: #1a1a1a; color: #e0e0e0; }
@@ -14,7 +21,12 @@
     .toolbar { display: flex; align-items: center; gap: 8px; padding: 12px; background: #252525; border-bottom: 1px solid #333; }
     .toolbar button { padding: 8px 16px; border: none; border-radius: 6px; background: #3b82f6; color: white; font-size: 14px; cursor: pointer; white-space: nowrap; }
     .toolbar button:hover { background: #2563eb; }
+    .toolbar button:disabled { background: #444; color: #888; cursor: default; }
     .toolbar .dir-name { color: #888; font-size: 13px; }
+    .toolbar .spacer { flex: 1; }
+    .toolbar label { display: flex; align-items: center; gap: 5px; color: #999; font-size: 13px; cursor: pointer; user-select: none; }
+    .toolbar select { background: #333; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 4px 6px; font-size: 12px; max-width: 200px; }
+    .toolbar [hidden] { display: none; }
 
     .main { flex: 1; display: flex; overflow: hidden; }
 
@@ -34,41 +46,60 @@
     .tree-dir-label { padding-left: calc(12px + var(--depth) * 16px); }
 
     .viewer {
-      flex: 1; display: flex; align-items: center; justify-content: center; position: relative;
+      flex: 1; position: relative; overflow: hidden;
       background-color: #2a2a2a;
       background-image:
         linear-gradient(rgba(255,255,255,.03) 1px, transparent 1px),
         linear-gradient(90deg, rgba(255,255,255,.03) 1px, transparent 1px);
       background-size: 40px 40px;
     }
-    .viewer #viewer { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
-    .viewer model-viewer { width: 100%; height: 100%; --poster-color: transparent; }
-    .empty-state { color: #999; font-size: 15px; }
-    .statusbar { padding: 6px 12px; background: #252525; border-top: 1px solid #333; font-size: 12px; color: #888; }
+    /* 렌더러는 alpha:true — CSS 격자 배경이 캔버스 너머로 그대로 비친다.
+       width/height를 명시해야 한다. canvas는 replaced element라 width가 auto면 inset:0을 무시하고
+       drawing buffer 크기(pixelRatio가 곱해진 값)를 그대로 CSS 크기로 써서 컨테이너를 넘쳐버린다. */
+    .viewer canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    .empty-state {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      color: #999; font-size: 15px; text-align: center; padding: 20px; pointer-events: none;
+    }
+    .statusbar { padding: 6px 12px; background: #252525; border-top: 1px solid #333; font-size: 12px; color: #888; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .statusbar .warn { color: #d9a441; }
   </style>
 </head>
 <body>
   <div class="toolbar">
     <button id="openBtn">폴더 열기</button>
     <span class="dir-name" id="dirLabel"></span>
+    <span class="spacer"></span>
+    <select id="animClip" hidden></select>
+    <label id="animCtl" hidden><input type="checkbox" id="animPlay">애니메이션</label>
+    <label><input type="checkbox" id="autoRotate" checked>자동 회전</label>
   </div>
   <div class="main">
     <div class="sidebar" id="sidebar"></div>
     <div class="viewer" id="viewerWrap">
-      <div id="viewer">
-        <div class="empty-state" id="emptyState">폴더를 선택하고 3D 파일을 클릭하세요</div>
-        <model-viewer id="mv" camera-controls auto-rotate shadow-intensity="1" environment-image="neutral" min-camera-orbit="auto auto 0%" max-camera-orbit="auto auto 200%" style="width:100%;height:100%;display:none"></model-viewer>
-      </div>
+      <div class="empty-state" id="emptyState">폴더를 선택하고 3D 파일을 클릭하세요</div>
     </div>
   </div>
   <div class="statusbar" id="statusbar" aria-live="polite">준비</div>
 
   <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+    import { FBXLoader } from "three/addons/loaders/FBXLoader.js";
+    import { DRACOLoader } from "three/addons/loaders/DRACOLoader.js";
+    import { KTX2Loader } from "three/addons/loaders/KTX2Loader.js";
+    import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+
     const dirLabel = document.getElementById("dirLabel");
     const sidebar = document.getElementById("sidebar");
     const statusbar = document.getElementById("statusbar");
     const emptyState = document.getElementById("emptyState");
-    const mv = document.getElementById("mv");
+    const viewerWrap = document.getElementById("viewerWrap");
+    const autoRotateBox = document.getElementById("autoRotate");
+    const animCtl = document.getElementById("animCtl");
+    const animPlay = document.getElementById("animPlay");
+    const animClip = document.getElementById("animClip");
 
     if (!("showDirectoryPicker" in window)) {
       document.getElementById("openBtn").disabled = true;
@@ -76,26 +107,293 @@
       statusbar.textContent = "미지원 브라우저";
     }
 
-    const modelExts = [".glb", ".gltf"];
-    const fileMap = new Map();
-    const blobCache = new Map();
+    const modelExts = [".glb", ".gltf", ".fbx"];
+    // 모델이 외부 파일로 참조하는 리소스. 트리에는 안 보이지만 이름으로 되찾을 수 있게 인덱싱한다.
+    // 별도 로더가 필요한 포맷(.tga/.dds/.hdr)은 일부러 뺐다. 여기 넣으면 파일을 찾아 넘겨주고도
+    // 디코드에서 조용히 실패하지만, 빼두면 "텍스처 없음"으로 상태바에 정직하게 드러난다.
+    const assetExts = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ktx2", ".bin"];
+    // 못 찾은 텍스처 자리에 끼우는 1x1 불투명 흰색 PNG.
+    // 흰색이라야 baseColor와 곱해져도 원래 색이 유지되고, 404 대신 조용히 넘어간다.
+    const WHITE_PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4//8/AAX+Av4zEpUUAAAAAElFTkSuQmCC";
+
+    const fileMap = new Map();      // path -> File
+    const assetIndex = new Map();   // basename(소문자) -> path[]  — 같은 이름이 여러 폴더에 있을 수 있어 배열
+    const blobCache = new Map();    // path -> blob URL
     let activeEl = null;
+    let loadToken = 0;              // 트리를 빠르게 연타했을 때 늦게 도착한 결과가 덮어쓰지 않도록
 
-    mv.addEventListener("progress", (e) => {
-      const pct = Math.round(e.detail.totalProgress * 100);
-      statusbar.textContent = `로딩: ${mv.getAttribute("alt")} (${pct}%)`;
-    });
-    mv.addEventListener("load", () => {
-      statusbar.textContent = mv.getAttribute("alt");
-    });
-    mv.addEventListener("error", () => {
-      statusbar.textContent = "모델 로드 실패";
-      mv.style.display = "none";
-      emptyState.textContent = "모델을 로드할 수 없습니다";
-      emptyState.style.display = "";
+    // ---------- three.js 씬 ----------
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.toneMapping = THREE.NeutralToneMapping;
+    viewerWrap.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 1000);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.autoRotate = true;
+    controls.autoRotateSpeed = 1.2;
+    autoRotateBox.addEventListener("change", () => { controls.autoRotate = autoRotateBox.checked; });
+
+    // scene.environment(IBL)는 Standard/Physical 머티리얼에만 적용된다. FBXLoader는 FBX의
+    // Lambert/Phong을 MeshPhongMaterial로 매핑하므로 IBL만 두면 FBX가 통째로 검게 나온다.
+    // → glTF PBR용 IBL과 FBX Phong용 실광원을 함께 둔다.
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x333344, 1.6));
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.4);
+    keyLight.position.set(1, 2, 1.5);
+    scene.add(keyLight);
+    const fillLight = new THREE.DirectionalLight(0xffffff, 0.6);
+    fillLight.position.set(-1.5, 0.5, -1);
+    scene.add(fillLight);
+
+    function resize() {
+      const w = viewerWrap.clientWidth;
+      const h = viewerWrap.clientHeight;
+      if (!w || !h) return;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h, false);
+    }
+    new ResizeObserver(resize).observe(viewerWrap);
+    resize();
+
+    // ---------- 애니메이션 ----------
+    // 클립이 있어도 자동 재생하지 않는다. 미니맵처럼 정적인 형상을 확인하는 용도가 기본이고,
+    // 재생 중에는 카메라를 맞춰둔 프레임이 계속 바뀌어 형상을 보기 어렵다.
+    const timer = new THREE.Timer();
+    timer.connect(document);   // 탭이 비활성이었다가 돌아올 때 delta가 튀어 애니메이션이 순간이동하지 않게
+    let mixer = null;
+    let clipActions = [];
+
+    function clearAnimation() {
+      mixer?.stopAllAction();
+      mixer = null;
+      clipActions = [];
+      animPlay.checked = false;
+      animCtl.hidden = true;
+      animClip.hidden = true;
+      animClip.replaceChildren();
+    }
+
+    function setupAnimation(obj, clips) {
+      clearAnimation();
+      if (!clips?.length) return;
+      mixer = new THREE.AnimationMixer(obj);
+      clipActions = clips.map((clip) => mixer.clipAction(clip));
+      animClip.replaceChildren(...clips.map((clip, i) => new Option(clip.name || `클립 ${i + 1}`, String(i))));
+      animClip.hidden = clips.length < 2;
+      animCtl.hidden = false;
+    }
+
+    function applyAnimationState() {
+      if (!mixer) return;
+      const action = clipActions[Number(animClip.value) || 0];
+      mixer.stopAllAction();
+      if (!action) return;
+      if (animPlay.checked) {
+        action.reset().play();
+        return;
+      }
+      // 끄면 멈춘 프레임 그대로 남지 않도록 첫 프레임으로 되돌린 뒤 정지시킨다
+      action.reset().play();
+      mixer.update(0);
+      action.stop();
+    }
+    animPlay.addEventListener("change", applyAnimationState);
+    animClip.addEventListener("change", applyAnimationState);
+
+    renderer.setAnimationLoop((time) => {
+      timer.update(time);
+      if (mixer && animPlay.checked) mixer.update(timer.getDelta());
+      controls.update();
+      renderer.render(scene, camera);
     });
 
-    // IndexedDB — handle 저장/복원
+    // ---------- 모델 로드 ----------
+    // DRACO/KTX2 디코더는 워커 풀을 들고 있어 재생성이 비싸다. 로드마다 새로 만들지 않고 공유한다.
+    // 디코더 경로는 importmap의 three/addons/ 매핑에서 끌어와 CDN 버전을 한 곳(importmap)에서만 관리한다.
+    const addonsBase = import.meta.resolve("three/addons/");
+    const dracoLoader = new DRACOLoader().setDecoderPath(addonsBase + "libs/draco/");
+    const ktx2Loader = new KTX2Loader().setTranscoderPath(addonsBase + "libs/basis/").detectSupport(renderer);
+
+    // FBX는 텍스처를 임베드하지 않고 저작 PC의 절대 경로(C:\...\tex.png)로 참조하는 일이 흔하고,
+    // .gltf도 외부 .bin/텍스처를 상대 경로로 참조한다. blob URL로 열면 두 경우 모두 해석에 실패하므로
+    // 요청 URL에서 파일명만 떼어 스캔해둔 파일에서 되찾아 blob URL로 바꿔치기한다.
+    //
+    // 로더는 외부 리소스 URL을 "모델 URL의 base + 파일명"으로 조합한다. 모델이 blob URL이면 텍스처 요청도
+    // blob:http://host/tex.png 형태로 나오므로, blob 여부로는 모델과 리소스를 구분할 수 없다.
+    // 반드시 지금 로드 중인 모델 URL과 정확히 일치하는 것만 통과시켜야 한다.
+    function makeManager(modelUrl, baseDir, missing) {
+      const manager = new THREE.LoadingManager();
+      manager.setURLModifier((url) => {
+        if (url === modelUrl || url.startsWith("data:")) return url;
+        // Windows(\)와 POSIX(/) 구분자가 섞여 들어오고, 공백·한글은 %XX로 인코딩되어 온다
+        const name = decodeURIComponent(url.split(/[\\/]/).pop() || "");
+        const candidates = assetIndex.get(name.toLowerCase());
+        if (candidates) {
+          // 같은 파일명이 층별 폴더마다 있으므로(예: T_naviMap_Floor1_C.png) 모델과 같은 폴더를 우선한다
+          const path = candidates.find((p) => p.slice(0, p.lastIndexOf("/") + 1) === baseDir) ?? candidates[0];
+          const blobUrl = blobUrlFor(path);
+          if (blobUrl) return blobUrl;
+        }
+        // GLB처럼 리소스를 파일 안에 품고 있으면 로더가 URL.createObjectURL로 blob을 직접 만든다.
+        // 그 URL은 경로가 UUID라 확장자가 없고, 우리가 손댈 대상이 아니다. 반대로 외부 참조가
+        // 조합된 URL은 blob:host/tex.png처럼 확장자가 남아 있으므로 이 둘을 확장자로 가른다.
+        if (url.startsWith("blob:") && !/\.[a-z0-9]{2,5}$/i.test(name)) return url;
+        missing.add(name || url);
+        return WHITE_PIXEL;
+      });
+      return manager;
+    }
+
+    function createLoader(ext, manager) {
+      if (ext === ".fbx") return new FBXLoader(manager);
+      return new GLTFLoader(manager).setDRACOLoader(dracoLoader).setKTX2Loader(ktx2Loader);
+    }
+
+    let currentModel = null;
+
+    function disposeModel() {
+      if (!currentModel) return;
+      clearAnimation();
+      scene.remove(currentModel);
+      currentModel.traverse((obj) => {
+        obj.geometry?.dispose();
+        const materials = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+        for (const mat of materials) {
+          for (const value of Object.values(mat)) {
+            // 씬 공용 IBL은 모델과 수명이 다르다. 함께 버리면 다음 모델의 조명이 사라진다.
+            if (value?.isTexture && value !== scene.environment) value.dispose();
+          }
+          mat.dispose();
+        }
+      });
+      currentModel = null;
+    }
+
+    // 모델을 화면에 꽉 차게 잡는다. Unity에서 나온 FBX는 cm 단위라 glTF 대비 100배 크게 들어오는데,
+    // 거리와 near/far를 모두 모델 크기에서 유도하므로 스케일 차이가 자동으로 흡수된다.
+    //
+    // 바운딩 스피어로 거리를 잡으면 안 된다. 미니맵처럼 납작하고 넓은 모델은 스피어 지름이
+    // 실제 투영 크기보다 훨씬 커서(예: 25000x978x12500 판의 스피어 지름은 28000) 카메라가 과하게
+    // 멀어진다. 박스 8개 코너를 뷰 기저로 투영해 프러스텀에 들어오는 최소 거리를 직접 구한다.
+    function frameObject(obj) {
+      const box = new THREE.Box3().setFromObject(obj);
+      if (box.isEmpty()) return;
+      const center = box.getCenter(new THREE.Vector3());
+      const extent = box.getSize(new THREE.Vector3()).length() / 2;
+
+      const dir = new THREE.Vector3(1, 0.55, 1).normalize();   // 모델 기준 카메라가 놓일 방향(3/4 뷰)
+      const forward = dir.clone().negate();
+      const right = new THREE.Vector3().crossVectors(forward, camera.up).normalize();
+      const up = new THREE.Vector3().crossVectors(right, forward).normalize();
+
+      const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+      const tanH = tanV * camera.aspect;
+      const corner = new THREE.Vector3();
+      let distance = 0;
+      for (let i = 0; i < 8; i++) {
+        corner.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z).sub(center);
+        const depth = corner.dot(forward);   // 카메라에서 멀어지는 쪽이 +
+        distance = Math.max(
+          distance,
+          Math.abs(corner.dot(right)) / tanH + depth,
+          Math.abs(corner.dot(up)) / tanV + depth
+        );
+      }
+      distance = Math.max(distance, extent * 0.01) * 1.08;
+
+      camera.position.copy(center).addScaledVector(dir, distance);
+      controls.target.copy(center);
+      controls.minDistance = distance * 0.05;
+      controls.maxDistance = distance * 4;
+
+      // near/far 폭이 넓을수록 depth 정밀도가 떨어져 겹친 면이 카메라 이동에 따라 번쩍인다.
+      // 고정값 대신 프레이밍 거리에 맞춰 필요한 최소 범위로 잡는다.
+      camera.near = distance * 0.01;
+      camera.far = controls.maxDistance + extent * 2;
+      camera.updateProjectionMatrix();
+      controls.update();
+    }
+
+    function countStats(obj) {
+      let meshes = 0;
+      let triangles = 0;
+      obj.traverse((o) => {
+        if (!o.isMesh || !o.geometry) return;
+        meshes++;
+        const geo = o.geometry;
+        triangles += (geo.index ? geo.index.count : geo.attributes.position?.count ?? 0) / 3;
+      });
+      return { meshes, triangles: Math.round(triangles) };
+    }
+
+    function blobUrlFor(path) {
+      let url = blobCache.get(path);
+      if (!url) {
+        const file = fileMap.get(path);
+        if (!file) return null;
+        url = URL.createObjectURL(file);
+        blobCache.set(path, url);
+      }
+      return url;
+    }
+
+    function loadModel(path, name) {
+      const token = ++loadToken;
+      statusbar.textContent = `로딩: ${name}…`;
+
+      const url = blobUrlFor(path);
+      if (!url) {
+        statusbar.textContent = "파일을 읽을 수 없습니다";
+        return;
+      }
+
+      const ext = name.slice(name.lastIndexOf(".")).toLowerCase();
+      const baseDir = path.slice(0, path.lastIndexOf("/") + 1);
+      const missing = new Set();
+      const loader = createLoader(ext, makeManager(url, baseDir, missing));
+
+      loader.load(
+        url,
+        (result) => {
+          if (token !== loadToken) return;
+          disposeModel();
+          currentModel = result.isObject3D ? result : result.scene;
+          scene.add(currentModel);
+          frameObject(currentModel);
+          setupAnimation(currentModel, result.animations);
+          emptyState.style.display = "none";
+
+          const { meshes, triangles } = countStats(currentModel);
+          const tri = triangles >= 1000 ? `${(triangles / 1000).toFixed(1)}k` : String(triangles);
+          statusbar.replaceChildren(`${name} · 메쉬 ${meshes} · 삼각형 ${tri}`);
+          if (missing.size > 0) {
+            const names = [...missing];
+            const warn = document.createElement("span");
+            warn.className = "warn";
+            warn.textContent = ` · 텍스처 ${names.length}개 없음: ${names.slice(0, 3).join(", ")}${names.length > 3 ? " 외" : ""}`;
+            warn.title = names.join("\n");   // 전체 목록은 상태바 한 줄을 넘기므로 툴팁으로
+            statusbar.appendChild(warn);
+          }
+        },
+        undefined,
+        (err) => {
+          if (token !== loadToken) return;
+          console.error(err);
+          disposeModel();
+          statusbar.textContent = `${name} — 로드 실패`;
+          emptyState.textContent = "모델을 로드할 수 없습니다";
+          emptyState.style.display = "";
+        }
+      );
+    }
+
+    // ---------- IndexedDB — handle 저장/복원 ----------
     function openDB() {
       return new Promise((resolve, reject) => {
         const req = indexedDB.open("3d-viewer", 1);
@@ -121,27 +419,36 @@
       });
     }
 
-    // 디렉토리 재귀 스캔
+    // ---------- 디렉토리 스캔 ----------
     async function scanDir(dirHandle, prefix = "") {
       const paths = [];
       for await (const entry of dirHandle.values()) {
         const path = prefix ? `${prefix}/${entry.name}` : entry.name;
         if (entry.kind === "directory") {
           paths.push(...await scanDir(entry, path));
-        } else if (modelExts.some((ext) => entry.name.toLowerCase().endsWith(ext))) {
-          const file = await entry.getFile();
-          fileMap.set(path, file);
+          continue;
+        }
+        const lower = entry.name.toLowerCase();
+        if (modelExts.some((ext) => lower.endsWith(ext))) {
+          fileMap.set(path, await entry.getFile());
           paths.push(path);
+        } else if (assetExts.some((ext) => lower.endsWith(ext))) {
+          fileMap.set(path, await entry.getFile());
+          const list = assetIndex.get(lower);
+          if (list) list.push(path);
+          else assetIndex.set(lower, [path]);
         }
       }
       return paths;
     }
 
-    // 폴더 열기 공통 로직
     async function openDirectory(dirHandle) {
       fileMap.clear();
+      assetIndex.clear();
       blobCache.forEach((url) => URL.revokeObjectURL(url));
       blobCache.clear();
+      disposeModel();
+      activeEl = null;
 
       dirLabel.textContent = dirHandle.name;
       statusbar.textContent = "스캔 중…";
@@ -149,6 +456,9 @@
       const modelFiles = await scanDir(dirHandle);
 
       sidebar.replaceChildren();
+      emptyState.textContent = "폴더를 선택하고 3D 파일을 클릭하세요";
+      emptyState.style.display = "";
+
       if (modelFiles.length === 0) {
         const msg = document.createElement("div");
         msg.style.cssText = "padding:12px;color:#999";
@@ -163,7 +473,6 @@
       statusbar.textContent = `${modelFiles.length}개 파일`;
     }
 
-    // 버튼 클릭 — 새 폴더 선택
     document.getElementById("openBtn").addEventListener("click", async () => {
       try {
         const dirHandle = await window.showDirectoryPicker();
@@ -187,6 +496,7 @@
       }
     })();
 
+    // ---------- 트리 ----------
     function buildTree(paths) {
       const root = [];
       for (const fullPath of paths) {
@@ -255,21 +565,6 @@
     window.addEventListener("beforeunload", () => {
       blobCache.forEach((url) => URL.revokeObjectURL(url));
     });
-
-    function loadModel(path, name) {
-      statusbar.textContent = `로딩: ${name}…`;
-      let blobUrl = blobCache.get(path);
-      if (!blobUrl) {
-        const file = fileMap.get(path);
-        if (!file) return;
-        blobUrl = URL.createObjectURL(file);
-        blobCache.set(path, blobUrl);
-      }
-      emptyState.style.display = "none";
-      mv.style.display = "";
-      mv.setAttribute("alt", name);
-      mv.setAttribute("src", blobUrl);
-    }
   </script>
 </body>
 </html>
