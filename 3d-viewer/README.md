@@ -16,7 +16,7 @@
 
 ## Demo
 
-https://psw7205.github.io/tools/3d-viewer/
+https://sangwoo-kr.github.io/tools/3d-viewer/
 
 ## Browser Support
 
